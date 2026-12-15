@@ -126,10 +126,13 @@ def init_db():
             )
 
             now = datetime.now()
+            bill_due = datetime.combine(
+                date.today() + timedelta(days=1), datetime.min.time()
+            ).replace(hour=10)
             reminders = [
                 ("قياس ضغط الدم", (now + timedelta(hours=2)).isoformat(timespec="minutes"), "قياس صحي"),
-                ("شرب الماء", (now + timedelta(hours=3)).isoformat(timespec="minutes"), "روتين يومي"),
                 ("تناول الدواء حسب الوصفة", (now + timedelta(hours=4)).isoformat(timespec="minutes"), "دواء"),
+                ("دفع الفواتير", bill_due.isoformat(timespec="minutes"), "فواتير"),
             ]
             con.executemany(
                 "INSERT INTO reminders(title,due_at,category) VALUES (?,?,?)",
@@ -166,6 +169,62 @@ def execute(sql, params=()):
 
 init_db()
 
+# Drop the old sample "drink water" reminder and keep a bill-payment reminder.
+# This removes only that exact sample, not other reminders the user created.
+with db() as con:
+    con.execute(
+        "DELETE FROM reminders WHERE title='شرب الماء' AND category='روتين يومي'"
+    )
+    bill_exists = con.execute(
+        "SELECT COUNT(*) FROM reminders WHERE category='فواتير' OR title LIKE '%فواتير%'"
+    ).fetchone()[0]
+    if bill_exists == 0:
+        bill_due = datetime.combine(
+            date.today() + timedelta(days=1), datetime.min.time()
+        ).replace(hour=10)
+        con.execute(
+            "INSERT INTO reminders(title,due_at,category,status) VALUES (?,?,?,'مجدول')",
+            (
+                "دفع الفواتير",
+                bill_due.isoformat(timespec="minutes"),
+                "فواتير",
+            ),
+        )
+
+# ------------------------- Demo sign-in screen -------------------------
+# This is a UI prototype only. It does NOT authenticate users securely.
+# The password is never saved; sign-in state exists only for this browser session.
+if "authenticated" not in st.session_state:
+    st.session_state["authenticated"] = False
+if "display_name" not in st.session_state:
+    st.session_state["display_name"] = ""
+
+if not st.session_state["authenticated"]:
+    st.markdown(
+        f'<div class="main-title">مرحباً بك {st.session_state["display_name"]} في ElderDaily AI 🌿</div>',
+        unsafe_allow_html=True,
+    )
+    st.markdown("### تسجيل الدخول")
+    st.write("أدخل اسمك وكلمة المرور للانتقال إلى لوحة الرعاية اليومية.")
+    with st.form("demo_login_form"):
+        login_name = st.text_input("الاسم", placeholder="اكتب اسمك")
+        login_password = st.text_input(
+            "كلمة المرور", type="password", placeholder="أدخل كلمة المرور"
+        )
+        login_submit = st.form_submit_button("دخول", type="primary")
+    st.caption(
+        "نسخة تجريبية: هذه الشاشة لا تنشئ حساباً حقيقياً ولا تتحقق من كلمة المرور. "
+        "لا تستخدم كلمة مرورك الشخصية هنا. يلزم ربط نظام مصادقة آمن قبل الإطلاق الفعلي."
+    )
+    if login_submit:
+        if not login_name.strip() or not login_password:
+            st.error("يرجى إدخال الاسم وكلمة المرور.")
+        else:
+            st.session_state["display_name"] = login_name.strip()
+            st.session_state["authenticated"] = True
+            st.rerun()
+    st.stop()
+
 # ------------------------- Navigation helpers -------------------------
 
 PAGES = [
@@ -193,7 +252,8 @@ KNOWLEDGE = {
     "H01.1": "ينبغي تسجيل قياسات ضغط الدم مع التاريخ والوقت ووضعية القياس، ومراجعة الاتجاهات مع مقدم الرعاية الصحية.",
     "H02.1": "تفسير قراءة سكر الدم يعتمد على توقيت القياس، مثل الصيام أو ما بعد الطعام، وعلى الخطة الشخصية التي وضعها مقدم الرعاية.",
     "H03.1": "يجب تناول الأدوية وفق الوصفة الطبية المعتمدة، ولا ينبغي للمساعد تغيير الجرعة أو توقيت الدواء من تلقاء نفسه.",
-    "H04.1": "يمكن للمستخدم إنشاء تذكير لشرب الماء أو قياس الضغط أو السكر في الوقت الذي يختاره.",
+    "H04.1": "يمكن للمستخدم إنشاء تذكير بقياس الضغط أو السكر، أو بتناول الدواء وفق الوصفة الطبية المعتمدة، أو بدفع الفواتير مثل الكهرباء والإيجار.",
+    "H09.1": "تذكير دفع الفواتير ينبّه المستخدم في التاريخ والوقت المحددين. التذكير لا يدفع الفاتورة تلقائياً، وعلى المستخدم إتمام الدفع بنفسه.",
     "H05.1": "يمكن للمستخدم طلب موعد طبي وتحديد التخصص والتاريخ المفضل، لكن تأكيد الحجز يتطلب الاتصال بمزود المواعيد.",
     "H06.1": "يمكن اقتراح نشاط بدني عام مثل المشي الخفيف عندما يكون مناسباً لقدرة المستخدم وتوجيهات مقدم الرعاية الصحية.",
     "H07.1": "إذا ظهرت أعراض شديدة أو مفاجئة مثل ألم الصدر أو صعوبة التنفس أو فقدان الوعي، يجب طلب المساعدة الطبية الطارئة فوراً.",
@@ -487,6 +547,11 @@ def assistant_reply(user_text):
 
 st.sidebar.markdown("## 🌿 ElderDaily AI")
 st.sidebar.caption("مساعد ذكي للرعاية اليومية لكبار السن")
+st.sidebar.write(f"مرحباً، {st.session_state['display_name']}")
+if st.sidebar.button("تسجيل الخروج"):
+    st.session_state["authenticated"] = False
+    st.session_state["display_name"] = ""
+    st.rerun()
 
 page = st.sidebar.radio(
     "التنقل",
@@ -503,7 +568,7 @@ st.sidebar.caption("لا تقدم تشخيصاً أو علاجاً طبياً.")
 
 if page == "الرئيسية":
     st.markdown(
-        '<div class="main-title">مرحباً بك في ElderDaily AI 🌿</div>',
+        f'<div class="main-title">مرحباً بك {st.session_state["display_name"]} في ElderDaily AI 🌿</div>',
         unsafe_allow_html=True,
     )
     st.markdown(
@@ -566,7 +631,7 @@ if page == "الرئيسية":
                         "glucose_context": "توقيت القياس",
                     }
                 ),
-                use_container_width=True,
+                width="stretch",
                 hide_index=True,
             )
 
@@ -583,7 +648,7 @@ if page == "الرئيسية":
                         "status": "الحالة",
                     }
                 ),
-                use_container_width=True,
+                width="stretch",
                 hide_index=True,
             )
         else:
@@ -735,7 +800,7 @@ elif page == "السجل الصحي":
                 "id": "رقم",
             }
         ),
-        use_container_width=True,
+        width="stretch",
         hide_index=True,
     )
     st.caption(
@@ -836,7 +901,7 @@ elif page == "المساعد الذكي":
         "ما مواعيدي وأنشطتي اليوم؟",
         "ذكرني بقياس الضغط",
         "أريد طلب موعد مع طبيب",
-        "ما المعلومات المتوفرة عن شرب الماء؟",
+        "ما المعلومات المتوفرة عن دفع الفواتير؟",
         "أريد أن أبدأ المشي",
     ]
 
@@ -846,7 +911,7 @@ elif page == "المساعد الذكي":
         if cols[i % 2].button(
             example,
             key=f"example_{i}",
-            use_container_width=True,
+            width="stretch",
         ):
             answer, tool, refs, _ = assistant_reply(example)
 
@@ -879,17 +944,17 @@ elif page == "المساعد الذكي":
 elif page == "التذكيرات":
     st.title("التذكيرات")
     st.markdown(
-        "أنشئ تذكيرات للروتين اليومي أو القياسات أو الدواء حسب الوصفة المعتمدة."
+        "أنشئ تذكيرات لدفع الفواتير أو الروتين اليومي أو القياسات أو الدواء حسب الوصفة المعتمدة."
     )
 
     with st.form("reminder_form"):
         title = st.text_input(
             "عنوان التذكير",
-            placeholder="مثال: قياس ضغط الدم",
+            placeholder="مثال: دفع فاتورة الكهرباء",
         )
         category = st.selectbox(
             "نوع التذكير",
-            ["قياس صحي", "دواء", "موعد", "روتين يومي", "نشاط"],
+            ["فواتير", "قياس صحي", "دواء", "موعد", "روتين يومي", "نشاط"],
         )
         due_date = st.date_input("التاريخ", value=date.today())
         due_time = st.time_input("الوقت")
@@ -1002,7 +1067,7 @@ elif page == "المواعيد":
                     "id": "رقم الطلب",
                 }
             ),
-            use_container_width=True,
+            width="stretch",
             hide_index=True,
         )
     else:
