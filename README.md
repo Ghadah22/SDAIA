@@ -6,36 +6,18 @@
 2. افتح Terminal داخل مجلد المشروع.
 3. أنشئ بيئة افتراضية:
 
-```bash
-python -m venv .venv
-```
 
-على macOS/Linux:
-
-```bash
-source .venv/bin/activate
-```
 
 على Windows:
 
-```powershell
-.venv\Scripts\activate
-```
 
-4. ثبّت المكتبات:
-
-```bash
-pip install -r requirements.txt
-```
 
 5. شغّل التطبيق:
 
-```bash
-streamlit run app.py
-```
+
 
 سيفتح التطبيق في المتصفح، عادة على:
-http://localhost:8501
+(https://elderdaily-ai.streamlit.app/) 
 
 ## محتويات النسخة الأولى
 
@@ -53,7 +35,7 @@ http://localhost:8501
 - النظام ليس جهازاً طبياً ولا يقدم تشخيصاً أو علاجاً.
 - لا يغير جرعات الأدوية أو تعليمات الطبيب.
 - المواعيد مجرد طلبات محلية تجريبية؛ لا يوجد تكامل مع مستشفى أو مزود حجز.
-- المساعد الحالي يعتمد على قواعد محلية، وليس LLM متصلاً.
+  
 - BM25 مبسط، ولا توجد Embeddings أو Vector Search فعلية بعد.
 - لا تدخل بيانات صحية حقيقية أو معلومات تعريفية في هذه النسخة التجريبية.
 
