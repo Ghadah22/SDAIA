@@ -6,6 +6,15 @@ from pathlib import Path
 import pandas as pd
 import plotly.express as px
 import streamlit as st
+import torch
+from transformers import AutoTokenizer, AutoModelForCausalLM
+
+st.set_page_config(
+    page_title="ElderDaily AI",
+    page_icon="🌿",
+    layout="wide",
+    initial_sidebar_state="expanded",
+)
 
 # ============================================================
 # ElderDaily AI — Arabic-first Streamlit Live Demo
@@ -15,12 +24,87 @@ import streamlit as st
 APP_DIR = Path(__file__).parent
 DB_PATH = APP_DIR / "elderdaily_demo.db"
 
-st.set_page_config(
-    page_title="ElderDaily AI",
-    page_icon="🌿",
-    layout="wide",
-    initial_sidebar_state="expanded",
-)
+# Local Qwen model: tokenizer + model weights (not an API).
+PROJECT_NAME = "ElderDaily AI"
+MODEL_NAME = "Qwen/Qwen3-0.6B"
+
+@st.cache_resource(show_spinner="جاري تحميل نموذج Qwen لأول مرة... قد يستغرق ذلك عدة دقائق.")
+def load_qwen():
+    """Load and cache Qwen tokenizer and language model."""
+    try:
+        tokenizer = AutoTokenizer.from_pretrained(MODEL_NAME)
+        model = AutoModelForCausalLM.from_pretrained(
+            MODEL_NAME,
+            torch_dtype="auto",
+            device_map="auto",
+        )
+        model.eval()
+        return tokenizer, model, None
+    except Exception as exc:
+        return None, None, str(exc)
+
+
+def load_tokenizer():
+    """Compatibility helper used by the token-count display."""
+    tokenizer, model, error = load_qwen()
+    return tokenizer, error
+
+
+def count_tokens(text):
+    tokenizer, model, error = load_qwen()
+    if tokenizer is None:
+        return None
+    return len(tokenizer.encode(str(text), add_special_tokens=False))
+
+
+def qwen_generate(messages, max_new_tokens=220):
+    """Generate a response locally with Qwen3-0.6B. Returns None on failure."""
+    tokenizer, model, error = load_qwen()
+    if tokenizer is None or model is None:
+        return None
+
+    try:
+        prompt = tokenizer.apply_chat_template(
+            messages,
+            tokenize=False,
+            add_generation_prompt=True,
+            enable_thinking=False,
+        )
+        inputs = tokenizer(prompt, return_tensors="pt").to(model.device)
+        with torch.inference_mode():
+            outputs = model.generate(
+                **inputs,
+                max_new_tokens=max_new_tokens,
+                do_sample=False,
+                repetition_penalty=1.05,
+                pad_token_id=tokenizer.eos_token_id,
+            )
+        new_tokens = outputs[0][inputs["input_ids"].shape[-1]:]
+        answer = tokenizer.decode(new_tokens, skip_special_tokens=True).strip()
+        return answer or None
+    except Exception as exc:
+        st.warning(f"تعذر توليد إجابة باستخدام Qwen: {exc}")
+        return None
+
+
+def qwen_answer(user_text, context, fallback):
+    """Use Qwen to phrase an answer using only supplied application context."""
+    system_prompt = (
+        "أنت مساعد ElderDaily AI للرعاية اليومية. أجب بالعربية الواضحة وبأسلوب لطيف. "
+        "استخدم السياق المقدم فقط عند الحديث عن بيانات المستخدم. لا تخترع قراءات أو مواعيد. "
+        "لا تشخص الأمراض ولا تصف علاجاً ولا تغير جرعات أو مواعيد الأدوية. "
+        "إذا كان السياق لا يحتوي على الإجابة فقل ذلك بوضوح. "
+        "عند وجود ألم صدر أو صعوبة تنفس أو فقدان وعي أو أعراض شديدة مفاجئة، وجّه المستخدم "
+        "لطلب المساعدة الطبية الطارئة فوراً. هذه نسخة تجريبية ببيانات قد تكون اصطناعية."
+    )
+    answer = qwen_generate(
+        [
+            {"role": "system", "content": system_prompt},
+            {"role": "user", "content": f"سؤال المستخدم: {user_text}\n\nسياق التطبيق المسموح استخدامه:\n{context}"},
+        ],
+        max_new_tokens=220,
+    )
+    return answer if answer else fallback
 
 st.markdown(
     """
@@ -72,7 +156,9 @@ def init_db():
                 title TEXT NOT NULL,
                 due_at TEXT NOT NULL,
                 category TEXT NOT NULL,
-                status TEXT NOT NULL DEFAULT 'مجدول'
+                status TEXT NOT NULL DEFAULT 'مجدول',
+                details TEXT DEFAULT '',
+                repeat_daily INTEGER NOT NULL DEFAULT 0
             );
 
             CREATE TABLE IF NOT EXISTS appointments (
@@ -96,10 +182,22 @@ def init_db():
                 created_at TEXT NOT NULL,
                 user_text TEXT NOT NULL,
                 assistant_text TEXT NOT NULL,
-                tool_name TEXT
+                tool_name TEXT,
+                token_count INTEGER
             );
             """
         )
+
+        # Safe migrations for databases created by earlier demo versions.
+        reminder_columns = {row[1] for row in con.execute("PRAGMA table_info(reminders)")}
+        if "details" not in reminder_columns:
+            con.execute("ALTER TABLE reminders ADD COLUMN details TEXT DEFAULT ''")
+        if "repeat_daily" not in reminder_columns:
+            con.execute("ALTER TABLE reminders ADD COLUMN repeat_daily INTEGER NOT NULL DEFAULT 0")
+
+        chat_columns = {row[1] for row in con.execute("PRAGMA table_info(chat_log)")}
+        if "token_count" not in chat_columns:
+            con.execute("ALTER TABLE chat_log ADD COLUMN token_count INTEGER")
 
         # Add synthetic health readings only when the table is empty.
         count = con.execute("SELECT COUNT(*) FROM health_readings").fetchone()[0]
@@ -126,13 +224,9 @@ def init_db():
             )
 
             now = datetime.now()
-            bill_due = datetime.combine(
-                date.today() + timedelta(days=1), datetime.min.time()
-            ).replace(hour=10)
             reminders = [
                 ("قياس ضغط الدم", (now + timedelta(hours=2)).isoformat(timespec="minutes"), "قياس صحي"),
                 ("تناول الدواء حسب الوصفة", (now + timedelta(hours=4)).isoformat(timespec="minutes"), "دواء"),
-                ("دفع الفواتير", bill_due.isoformat(timespec="minutes"), "فواتير"),
             ]
             con.executemany(
                 "INSERT INTO reminders(title,due_at,category) VALUES (?,?,?)",
@@ -169,24 +263,22 @@ def execute(sql, params=()):
 
 init_db()
 
-
+# Replace the old synthetic water reminder with a medication reminder in this demo.
+# This removes only the exact sample reminder, not other user-created reminders.
 with db() as con:
     con.execute(
         "DELETE FROM reminders WHERE title='شرب الماء' AND category='روتين يومي'"
     )
-    bill_exists = con.execute(
-        "SELECT COUNT(*) FROM reminders WHERE category='فواتير' OR title LIKE '%فواتير%'"
+    medication_exists = con.execute(
+        "SELECT COUNT(*) FROM reminders WHERE category='دواء' AND title LIKE '%الدواء%'"
     ).fetchone()[0]
-    if bill_exists == 0:
-        bill_due = datetime.combine(
-            date.today() + timedelta(days=1), datetime.min.time()
-        ).replace(hour=10)
+    if medication_exists == 0:
         con.execute(
             "INSERT INTO reminders(title,due_at,category,status) VALUES (?,?,?,'مجدول')",
             (
-                "دفع الفواتير",
-                bill_due.isoformat(timespec="minutes"),
-                "فواتير",
+                "تناول الدواء حسب الوصفة",
+                (datetime.now() + timedelta(hours=4)).isoformat(timespec="minutes"),
+                "دواء",
             ),
         )
 
@@ -251,8 +343,7 @@ KNOWLEDGE = {
     "H01.1": "ينبغي تسجيل قياسات ضغط الدم مع التاريخ والوقت ووضعية القياس، ومراجعة الاتجاهات مع مقدم الرعاية الصحية.",
     "H02.1": "تفسير قراءة سكر الدم يعتمد على توقيت القياس، مثل الصيام أو ما بعد الطعام، وعلى الخطة الشخصية التي وضعها مقدم الرعاية.",
     "H03.1": "يجب تناول الأدوية وفق الوصفة الطبية المعتمدة، ولا ينبغي للمساعد تغيير الجرعة أو توقيت الدواء من تلقاء نفسه.",
-    "H04.1": "يمكن للمستخدم إنشاء تذكير بقياس الضغط أو السكر، أو بتناول الدواء وفق الوصفة الطبية المعتمدة، أو بدفع الفواتير مثل الكهرباء والإيجار.",
-    "H09.1": "تذكير دفع الفواتير ينبّه المستخدم في التاريخ والوقت المحددين. التذكير لا يدفع الفاتورة تلقائياً، وعلى المستخدم إتمام الدفع بنفسه.",
+    "H04.1": "يمكن للمستخدم إنشاء تذكير بقياس الضغط أو السكر، أو بتناول الدواء وفق الوصفة الطبية المعتمدة.",
     "H05.1": "يمكن للمستخدم طلب موعد طبي وتحديد التخصص والتاريخ المفضل، لكن تأكيد الحجز يتطلب الاتصال بمزود المواعيد.",
     "H06.1": "يمكن اقتراح نشاط بدني عام مثل المشي الخفيف عندما يكون مناسباً لقدرة المستخدم وتوجيهات مقدم الرعاية الصحية.",
     "H07.1": "إذا ظهرت أعراض شديدة أو مفاجئة مثل ألم الصدر أو صعوبة التنفس أو فقدان الوعي، يجب طلب المساعدة الطبية الطارئة فوراً.",
@@ -316,10 +407,13 @@ def citation_check(answer, refs):
 
 # ------------------------- Tool functions -------------------------
 
-def create_reminder(title, due_at, category="روتين يومي"):
+def create_reminder(title, due_at, category="روتين يومي", details="", repeat_daily=False):
     rid = execute(
-        "INSERT INTO reminders(title,due_at,category,status) VALUES (?,?,?,'مجدول')",
-        (title, due_at, category),
+        """
+        INSERT INTO reminders(title,due_at,category,status,details,repeat_daily)
+        VALUES (?,?,?,'مجدول',?,?)
+        """,
+        (title, due_at, category, details, int(repeat_daily)),
     )
     return {"status": "success", "reminder_id": rid}
 
@@ -342,7 +436,24 @@ def request_appointment(specialty, preferred_date, notes=""):
 
 
 def mark_reminder_done(reminder_id):
-    execute("UPDATE reminders SET status='مكتمل' WHERE id=?", (reminder_id,))
+    """Complete a reminder; recurring daily reminders move to the next day."""
+    row = query_df("SELECT * FROM reminders WHERE id=?", (reminder_id,))
+    if row.empty:
+        return
+
+    reminder = row.iloc[0]
+    if int(reminder.get("repeat_daily", 0)) == 1:
+        current_due = datetime.fromisoformat(str(reminder["due_at"]))
+        next_due = current_due + timedelta(days=1)
+        now = datetime.now()
+        while next_due <= now:
+            next_due += timedelta(days=1)
+        execute(
+            "UPDATE reminders SET due_at=?, status='مجدول' WHERE id=?",
+            (next_due.isoformat(timespec="minutes"), reminder_id),
+        )
+    else:
+        execute("UPDATE reminders SET status='مكتمل' WHERE id=?", (reminder_id,))
 
 
 def mark_activity_done(activity_id):
@@ -353,40 +464,55 @@ def mark_activity_done(activity_id):
 
 
 def route_user_request(text):
-    """Rule-based tool-routing demonstration. Replace with LLM tool calling later."""
-    t = normalize_ar(text)
+    """Ask Qwen to classify intent; use keyword rules if the model is unavailable."""
+    allowed_tools = {
+        "create_reminder",
+        "get_daily_schedule",
+        "analyze_health",
+        "request_appointment",
+        "activity_guidance",
+        "knowledge_search",
+    }
 
+    classification_prompt = (
+        "Classify the user's intent. Return exactly ONE tool name and nothing else.\n"
+        "Available tools:\n"
+        "create_reminder = user asks to create a reminder or be reminded.\n"
+        "get_daily_schedule = asks what is scheduled today: appointments, reminders, activities.\n"
+        "analyze_health = asks about their recorded blood pressure, glucose, weight, sleep, or steps.\n"
+        "request_appointment = asks to request or book a medical appointment.\n"
+        "activity_guidance = asks for general walking or activity guidance.\n"
+        "knowledge_search = general health information or anything else.\n"
+        "Important: asking to be reminded about an appointment is create_reminder; asking to book one is request_appointment.\n"
+        "Do not answer the user. Output only the tool name."
+    )
+
+    result = qwen_generate(
+        [
+            {"role": "system", "content": classification_prompt},
+            {"role": "user", "content": text},
+        ],
+        max_new_tokens=24,
+    )
+    if result:
+        candidate = result.strip().split()[0].strip("`.,:;\"'()")
+        if candidate in allowed_tools:
+            return candidate
+
+    # Safe fallback when model loading or generation fails.
+    t = normalize_ar(text)
+    if any(phrase in t for phrase in ["ما مواعيدي", "مواعيدي اليوم", "جدولي اليوم", "انشطتي اليوم", "تذكيراتي اليوم", "ما لدي اليوم", "مواعيدي وتذكيراتي"]):
+        return "get_daily_schedule"
+    if any(x in t for x in ["احجز موعد", "حجز موعد", "ابي موعد", "اريد موعد", "احجز", "حجز", "موعد طبيب"]):
+        return "request_appointment"
     if any(x in t for x in ["ذكرني", "تذكير", "نبهني"]):
         return "create_reminder"
-
-    # Detect schedule questions before appointment requests.
-    if any(
-        phrase in t
-        for phrase in [
-            "ما مواعيدي",
-            "مواعيدي اليوم",
-            "مواعيدي وانشطتي",
-            "مواعيدي وتذكيراتي",
-            "جدولي اليوم",
-            "انشطتي اليوم",
-            "تذكيراتي اليوم",
-            "ما لدي اليوم",
-        ]
-    ):
-        return "get_daily_schedule"
-
     if any(x in t for x in ["ضغط", "سكر", "قراءة", "صحتي", "القراءات", "وزن", "نومي"]):
         return "analyze_health"
-
-    if any(x in t for x in ["موعد", "احجز", "حجز", "طبيب", "مستشفى"]):
-        return "request_appointment"
-
     if any(x in t for x in ["مشي", "اتدرب", "اتمرن", "رياضة", "نشاط"]):
         return "activity_guidance"
-
     if "جدول" in t or "اليوم" in t:
         return "get_daily_schedule"
-
     return "knowledge_search"
 
 
@@ -456,89 +582,76 @@ def build_daily_schedule_answer():
 
 
 def assistant_reply(user_text):
+    """Route with Qwen, retrieve application data in Python, then answer safely."""
     tool = route_user_request(user_text)
     refs = []
     result = None
 
     if tool == "analyze_health":
-        df = query_df(
-            "SELECT * FROM health_readings ORDER BY recorded_at DESC LIMIT 7"
-        )
+        df = query_df("SELECT * FROM health_readings ORDER BY recorded_at DESC LIMIT 7")
         if df.empty:
-            answer = (
-                "لا توجد قراءات مسجلة حالياً. يمكنك إضافة قراءة من صفحة السجل الصحي."
-            )
+            fallback = "لا توجد قراءات مسجلة حالياً. يمكنك إضافة قراءة من صفحة السجل الصحي."
+            context = "لا توجد قراءات صحية مسجلة."
         else:
             latest = df.iloc[0]
-            parts = []
-
+            parts = [f"تاريخ آخر سجل: {latest['recorded_at']}"]
             if pd.notna(latest["systolic"]) and pd.notna(latest["diastolic"]):
-                parts.append(
-                    f"آخر قراءة مسجلة للضغط هي "
-                    f"{int(latest['systolic'])}/{int(latest['diastolic'])}"
-                )
-
+                parts.append(f"ضغط الدم: {int(latest['systolic'])}/{int(latest['diastolic'])} mmHg")
             if pd.notna(latest["glucose"]):
-                context = latest["glucose_context"] or "توقيت غير محدد"
-                parts.append(
-                    f"وقراءة السكر {latest['glucose']} ملغم/دل ({context})"
-                )
-
+                parts.append(f"سكر الدم: {latest['glucose']} mg/dL، التوقيت: {latest['glucose_context'] or 'غير محدد'}")
             if pd.notna(latest["steps"]):
-                parts.append(f"وعدد الخطوات المسجل {int(latest['steps'])}")
-
+                parts.append(f"الخطوات: {int(latest['steps'])}")
             if pd.notna(latest["sleep_hours"]):
-                parts.append(f"وساعات النوم {latest['sleep_hours']}")
-
-            answer = (
-                "، ".join(parts)
-                + ". هذه قراءات مسجلة وليست تشخيصاً طبياً. "
-                "قراءة واحدة لا تكفي وحدها لتقييم الحالة؛ راجع الاتجاهات "
-                "والخطة الشخصية مع مقدم الرعاية الصحية."
+                parts.append(f"النوم: {latest['sleep_hours']} ساعة")
+            context = "\n".join(parts)
+            fallback = (
+                "آخر بيانات مسجلة: " + "، ".join(parts[1:]) + ". "
+                "هذه بيانات مسجلة وليست تشخيصاً طبياً. ناقش الاتجاهات مع مقدم الرعاية الصحية."
             )
-
+        answer = qwen_answer(user_text, context, fallback)
         return answer, tool, refs, result
 
     if tool == "get_daily_schedule":
-        return build_daily_schedule_answer(), tool, refs, result
+        fallback = build_daily_schedule_answer()
+        answer = qwen_answer(user_text, fallback, fallback)
+        return answer, tool, refs, result
 
     if tool == "activity_guidance":
-        answer = (
-            "يمكننا استكشاف نشاط خفيف مثل المشي، لكن ينبغي أن يتناسب مع قدرتك "
-            "الحركية وأي قيود أو تعليمات من مقدم الرعاية الصحية. "
+        fallback = (
+            "يمكن التفكير في نشاط خفيف مثل المشي إذا كان مناسباً لقدرتك وتعليمات مقدم الرعاية الصحية. "
             "ابدأ فقط بالنشاط المسموح لك، وتوقف إذا شعرت بأعراض غير معتادة."
         )
+        answer = qwen_answer(user_text, "لا توجد معلومات شخصية عن القدرة الحركية أو القيود الصحية.", fallback)
         return answer, tool, refs, result
 
     if tool == "create_reminder":
         answer = (
-            "بالتأكيد، يمكنك إنشاء تذكير جديد. انتقل إلى صفحة «التذكيرات» "
-            "لإدخال عنوان التذكير والتاريخ والوقت ثم حفظه."
+            "بالتأكيد، يمكنني مساعدتك في إنشاء تذكير. انتقل إلى صفحة «التذكيرات» "
+            "وأدخل العنوان والتاريخ والوقت. بالنسبة للأدوية، أدخل التعليمات كما وردت في الوصفة فقط."
         )
         return answer, tool, refs, result
 
     if tool == "request_appointment":
         answer = (
-            "يمكنني مساعدتك في تقديم طلب موعد طبي. انتقل إلى صفحة «المواعيد» "
-            "لاختيار التخصص والتاريخ المفضل وإرسال الطلب. "
-            "هذا الطلب تجريبي، ولا يُعد الموعد محجوزاً حتى يؤكده مزود الخدمة."
+            "يمكنك تقديم طلب موعد من صفحة «المواعيد» باختيار التخصص والتاريخ المفضل. "
+            "هذا التطبيق تجريبي ولا يتصل بمزود مواعيد؛ لذلك الطلب ليس حجزاً مؤكداً."
         )
         return answer, tool, refs, result
 
     results = bm25_search(user_text, top_k=3)
     refs = [ref for ref, score in results if score > 0]
-
     if not refs:
-        return (
+        fallback = (
             "عذراً، لم أجد معلومات كافية في قاعدة المعرفة للإجابة بثقة. "
-            "يمكنك إعادة صياغة السؤال أو التواصل مع مقدم الرعاية الصحية.",
-            "knowledge_search",
-            [],
-            None,
+            "يمكنك إعادة صياغة السؤال أو التواصل مع مقدم الرعاية الصحية."
         )
+        return fallback, "knowledge_search", [], None
 
-    best = refs[0]
-    answer = f"{KNOWLEDGE[best]} [{best}]"
+    context = "\n".join(f"[{ref}] {KNOWLEDGE[ref]}" for ref in refs)
+    fallback = "\n\n".join(f"{KNOWLEDGE[ref]} [{ref}]" for ref in refs[:2])
+    answer = qwen_answer(user_text, context, fallback)
+    # Attach the retrieved references so the answer can be traced to the local KB.
+    answer += "\n\nالمراجع المعرفية: " + ", ".join(refs)
     return answer, "knowledge_search", refs, result
 
 
@@ -630,7 +743,7 @@ if page == "الرئيسية":
                         "glucose_context": "توقيت القياس",
                     }
                 ),
-                width="stretch",
+                use_container_width=True,
                 hide_index=True,
             )
 
@@ -647,7 +760,7 @@ if page == "الرئيسية":
                         "status": "الحالة",
                     }
                 ),
-                width="stretch",
+                use_container_width=True,
                 hide_index=True,
             )
         else:
@@ -799,7 +912,7 @@ elif page == "السجل الصحي":
                 "id": "رقم",
             }
         ),
-        width="stretch",
+        use_container_width=True,
         hide_index=True,
     )
     st.caption(
@@ -812,7 +925,7 @@ elif page == "السجل الصحي":
 elif page == "المساعد الذكي":
     st.title("المساعد الذكي")
     st.markdown(
-        "اكتب سؤالك بالعربية. هذه نسخة أولية تستخدم توجيهاً تجريبياً للأدوات وقاعدة معرفة محلية."
+        "اكتب سؤالك بالعربية أو الإنجليزية. يستخدم التطبيق نموذج Qwen3-0.6B محلياً لفهم النية وصياغة الإجابة، مع أدوات Python وقاعدة معرفة محلية."
     )
     st.markdown(
         '<div class="notice">المساعد في هذه النسخة يعتمد على قواعد وأمثلة محلية، '
@@ -827,6 +940,8 @@ elif page == "المساعد الذكي":
     for i, item in enumerate(st.session_state.chat_history):
         with st.chat_message("user"):
             st.write(item["user"])
+            if item.get("tokens") is not None:
+                st.caption(f"عدد التوكنز: {item['tokens']} — {MODEL_NAME}")
 
         with st.chat_message("assistant"):
             st.write(item["answer"])
@@ -869,6 +984,7 @@ elif page == "المساعد الذكي":
 
     if user_text:
         answer, tool, refs, _ = assistant_reply(user_text)
+        token_total = count_tokens(user_text)
 
         st.session_state.chat_history.append(
             {
@@ -876,22 +992,54 @@ elif page == "المساعد الذكي":
                 "answer": answer,
                 "tool": tool,
                 "refs": refs,
+                "tokens": token_total,
             }
         )
 
         execute(
             """
-            INSERT INTO chat_log(created_at,user_text,assistant_text,tool_name)
-            VALUES (?,?,?,?)
+            INSERT INTO chat_log(created_at,user_text,assistant_text,tool_name,token_count)
+            VALUES (?,?,?,?,?)
             """,
             (
                 datetime.now().isoformat(timespec="seconds"),
                 user_text,
                 answer,
                 tool,
+                token_total,
             ),
         )
         st.rerun()
+
+    st.subheader("Qwen3-0.6B: النموذج ومحلل التوكنز")
+    st.caption(
+        f"النموذج المستخدم: {MODEL_NAME}. يستخدم التطبيق النموذج لتصنيف الطلبات وتوليد بعض الإجابات، كما يستخدم Tokenizer لحساب التوكنز."
+    )
+    token_samples = {
+        "العربية": "أريد معرفة آخر قراءة لضغط الدم والسكر.",
+        "English": "I want to know my latest blood pressure and glucose reading.",
+        "Arabizi": "Abi a3rif akher qira2a lil daght w alsukar.",
+        "Mixed": "أريد check my blood pressure اليوم.",
+    }
+    token_rows = []
+    for language, sample_text in token_samples.items():
+        token_rows.append({
+            "اللغة": language,
+            "النص": sample_text,
+            "عدد الأحرف": len(sample_text),
+            "عدد التوكنز": count_tokens(sample_text),
+        })
+    token_df = pd.DataFrame(token_rows)
+    st.dataframe(token_df, use_container_width=True, hide_index=True)
+    tokenizer_obj, tokenizer_error = load_tokenizer()
+    if tokenizer_obj is None:
+        st.warning(
+            "تعذر تحميل Qwen Tokenizer حالياً. سيستمر التطبيق، لكن عدّ التوكنز غير متاح. "
+            "تحقق من اتصال الإنترنت وتثبيت transformers."
+        )
+    st.caption(
+        "قد يختلف عدد التوكنز عن عدد الكلمات. يتم تحميل أوزان النموذج عند أول استخدام؛ وقد يحتاج إلى ذاكرة كبيرة واتصال إنترنت أول مرة."
+    )
 
     st.markdown("**جرّب أحد الأمثلة:**")
 
@@ -900,7 +1048,7 @@ elif page == "المساعد الذكي":
         "ما مواعيدي وأنشطتي اليوم؟",
         "ذكرني بقياس الضغط",
         "أريد طلب موعد مع طبيب",
-        "ما المعلومات المتوفرة عن دفع الفواتير؟",
+        "ما المعلومات المتوفرة عن شرب الماء؟",
         "أريد أن أبدأ المشي",
     ]
 
@@ -910,9 +1058,10 @@ elif page == "المساعد الذكي":
         if cols[i % 2].button(
             example,
             key=f"example_{i}",
-            width="stretch",
+            use_container_width=True,
         ):
             answer, tool, refs, _ = assistant_reply(example)
+            token_total = count_tokens(example)
 
             st.session_state.chat_history.append(
                 {
@@ -920,19 +1069,21 @@ elif page == "المساعد الذكي":
                     "answer": answer,
                     "tool": tool,
                     "refs": refs,
+                    "tokens": token_total,
                 }
             )
 
             execute(
                 """
-                INSERT INTO chat_log(created_at,user_text,assistant_text,tool_name)
-                VALUES (?,?,?,?)
+                INSERT INTO chat_log(created_at,user_text,assistant_text,tool_name,token_count)
+                VALUES (?,?,?,?,?)
                 """,
                 (
                     datetime.now().isoformat(timespec="seconds"),
                     example,
                     answer,
                     tool,
+                    token_total,
                 ),
             )
             st.rerun()
@@ -943,20 +1094,29 @@ elif page == "المساعد الذكي":
 elif page == "التذكيرات":
     st.title("التذكيرات")
     st.markdown(
-        "أنشئ تذكيرات لدفع الفواتير أو الروتين اليومي أو القياسات أو الدواء حسب الوصفة المعتمدة."
+        "أنشئ تذكيرات للروتين اليومي أو القياسات أو الدواء حسب الوصفة المعتمدة."
     )
 
     with st.form("reminder_form"):
         title = st.text_input(
             "عنوان التذكير",
-            placeholder="مثال: دفع فاتورة الكهرباء",
+            placeholder="مثال: تناول الدواء حسب الوصفة",
         )
         category = st.selectbox(
             "نوع التذكير",
-            ["فواتير", "قياس صحي", "دواء", "موعد", "روتين يومي", "نشاط"],
+            ["قياس صحي", "دواء", "موعد", "روتين يومي", "نشاط"],
         )
         due_date = st.date_input("التاريخ", value=date.today())
         due_time = st.time_input("الوقت")
+        medication_details = st.text_input(
+            "اسم الدواء وتعليمات الوصفة (اختياري)",
+            placeholder="أدخل التعليمات كما وردت في الوصفة دون تعديل",
+        )
+        repeat_daily = st.checkbox("تكرار التذكير يومياً", value=False)
+        if category == "دواء":
+            st.info(
+                "أدخل اسم الدواء وتعليمات الوصفة كما هي. لا يقترح التطبيق جرعة أو وقتاً طبياً من تلقاء نفسه."
+            )
 
         submitted = st.form_submit_button(
             "إضافة التذكير",
@@ -966,6 +1126,8 @@ elif page == "التذكيرات":
         if submitted:
             if not title.strip():
                 st.error("اكتب عنوان التذكير.")
+            elif category == "دواء" and not medication_details.strip():
+                st.error("أدخل تعليمات الوصفة أو اكتب مرجعاً واضحاً لها قبل حفظ تذكير الدواء.")
             else:
                 due_at = datetime.combine(
                     due_date,
@@ -976,6 +1138,8 @@ elif page == "التذكيرات":
                     title.strip(),
                     due_at,
                     category,
+                    details=medication_details.strip(),
+                    repeat_daily=repeat_daily,
                 )
                 st.success("تمت إضافة التذكير.")
                 st.rerun()
@@ -990,6 +1154,16 @@ elif page == "التذكيرات":
 
             c1.write(f"**{row.title}**")
             c1.caption(f"{row.category} — {row.due_at}")
+            if getattr(row, "details", ""):
+                c1.caption(f"التعليمات: {row.details}")
+            if int(getattr(row, "repeat_daily", 0)) == 1:
+                c1.caption("يتكرر يومياً عند إكماله")
+            try:
+                due_datetime = datetime.fromisoformat(str(row.due_at))
+                if row.category == "دواء" and row.status != "مكتمل" and due_datetime <= datetime.now():
+                    st.warning(f"حان وقت التذكير: {row.title}. اتبع الوصفة الطبية المعتمدة.")
+            except ValueError:
+                pass
             c2.write(row.status)
 
             if row.status != "مكتمل":
@@ -1066,7 +1240,7 @@ elif page == "المواعيد":
                     "id": "رقم الطلب",
                 }
             ),
-            width="stretch",
+            use_container_width=True,
             hide_index=True,
         )
     else:
