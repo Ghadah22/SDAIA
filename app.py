@@ -169,8 +169,7 @@ def execute(sql, params=()):
 
 init_db()
 
-# Drop the old sample "drink water" reminder and keep a bill-payment reminder.
-# This removes only that exact sample, not other reminders the user created.
+
 with db() as con:
     con.execute(
         "DELETE FROM reminders WHERE title='شرب الماء' AND category='روتين يومي'"
