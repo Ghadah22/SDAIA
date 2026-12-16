@@ -1,5 +1,6 @@
-transformers>=4.51.0
 streamlit>=1.36
 pandas>=2.0
 plotly>=5.20
-torch=2.3
+transformers>=4.51.0
+torch>=2.3.0
+accelerate
