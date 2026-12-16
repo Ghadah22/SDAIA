@@ -6,7 +6,8 @@ from pathlib import Path
 import pandas as pd
 import plotly.express as px
 import streamlit as st
-from transformers import AutoTokenizer
+import torch
+from transformers import AutoTokenizer, AutoModelForCausalLM
 
 st.set_page_config(
     page_title="ElderDaily AI",
@@ -23,27 +24,87 @@ st.set_page_config(
 APP_DIR = Path(__file__).parent
 DB_PATH = APP_DIR / "elderdaily_demo.db"
 
-# Tokenizer only: this does NOT load Qwen model weights or generate answers.
+# Local Qwen model: tokenizer + model weights (not an API).
 PROJECT_NAME = "ElderDaily AI"
 MODEL_NAME = "Qwen/Qwen3-0.6B"
 
-@st.cache_resource(show_spinner="جاري تحميل محلل التوكنز لأول مرة...")
-def load_tokenizer():
-    """Load and cache the Qwen tokenizer. Returns (tokenizer, error)."""
+@st.cache_resource(show_spinner="جاري تحميل نموذج Qwen لأول مرة... قد يستغرق ذلك عدة دقائق.")
+def load_qwen():
+    """Load and cache Qwen tokenizer and language model."""
     try:
         tokenizer = AutoTokenizer.from_pretrained(MODEL_NAME)
-        return tokenizer, None
+        model = AutoModelForCausalLM.from_pretrained(
+            MODEL_NAME,
+            torch_dtype="auto",
+            device_map="auto",
+        )
+        model.eval()
+        return tokenizer, model, None
     except Exception as exc:
-        # Keep the rest of the demo usable if Hugging Face is unreachable.
-        return None, str(exc)
+        return None, None, str(exc)
+
+
+def load_tokenizer():
+    """Compatibility helper used by the token-count display."""
+    tokenizer, model, error = load_qwen()
+    return tokenizer, error
 
 
 def count_tokens(text):
-    """Count tokens with Qwen tokenizer; None means tokenizer unavailable."""
-    tokenizer, error = load_tokenizer()
+    tokenizer, model, error = load_qwen()
     if tokenizer is None:
         return None
     return len(tokenizer.encode(str(text), add_special_tokens=False))
+
+
+def qwen_generate(messages, max_new_tokens=220):
+    """Generate a response locally with Qwen3-0.6B. Returns None on failure."""
+    tokenizer, model, error = load_qwen()
+    if tokenizer is None or model is None:
+        return None
+
+    try:
+        prompt = tokenizer.apply_chat_template(
+            messages,
+            tokenize=False,
+            add_generation_prompt=True,
+            enable_thinking=False,
+        )
+        inputs = tokenizer(prompt, return_tensors="pt").to(model.device)
+        with torch.inference_mode():
+            outputs = model.generate(
+                **inputs,
+                max_new_tokens=max_new_tokens,
+                do_sample=False,
+                repetition_penalty=1.05,
+                pad_token_id=tokenizer.eos_token_id,
+            )
+        new_tokens = outputs[0][inputs["input_ids"].shape[-1]:]
+        answer = tokenizer.decode(new_tokens, skip_special_tokens=True).strip()
+        return answer or None
+    except Exception as exc:
+        st.warning(f"تعذر توليد إجابة باستخدام Qwen: {exc}")
+        return None
+
+
+def qwen_answer(user_text, context, fallback):
+    """Use Qwen to phrase an answer using only supplied application context."""
+    system_prompt = (
+        "أنت مساعد ElderDaily AI للرعاية اليومية. أجب بالعربية الواضحة وبأسلوب لطيف. "
+        "استخدم السياق المقدم فقط عند الحديث عن بيانات المستخدم. لا تخترع قراءات أو مواعيد. "
+        "لا تشخص الأمراض ولا تصف علاجاً ولا تغير جرعات أو مواعيد الأدوية. "
+        "إذا كان السياق لا يحتوي على الإجابة فقل ذلك بوضوح. "
+        "عند وجود ألم صدر أو صعوبة تنفس أو فقدان وعي أو أعراض شديدة مفاجئة، وجّه المستخدم "
+        "لطلب المساعدة الطبية الطارئة فوراً. هذه نسخة تجريبية ببيانات قد تكون اصطناعية."
+    )
+    answer = qwen_generate(
+        [
+            {"role": "system", "content": system_prompt},
+            {"role": "user", "content": f"سؤال المستخدم: {user_text}\n\nسياق التطبيق المسموح استخدامه:\n{context}"},
+        ],
+        max_new_tokens=220,
+    )
+    return answer if answer else fallback
 
 st.markdown(
     """
@@ -403,40 +464,55 @@ def mark_activity_done(activity_id):
 
 
 def route_user_request(text):
-    """Rule-based tool-routing demonstration. Replace with LLM tool calling later."""
-    t = normalize_ar(text)
+    """Ask Qwen to classify intent; use keyword rules if the model is unavailable."""
+    allowed_tools = {
+        "create_reminder",
+        "get_daily_schedule",
+        "analyze_health",
+        "request_appointment",
+        "activity_guidance",
+        "knowledge_search",
+    }
 
+    classification_prompt = (
+        "Classify the user's intent. Return exactly ONE tool name and nothing else.\n"
+        "Available tools:\n"
+        "create_reminder = user asks to create a reminder or be reminded.\n"
+        "get_daily_schedule = asks what is scheduled today: appointments, reminders, activities.\n"
+        "analyze_health = asks about their recorded blood pressure, glucose, weight, sleep, or steps.\n"
+        "request_appointment = asks to request or book a medical appointment.\n"
+        "activity_guidance = asks for general walking or activity guidance.\n"
+        "knowledge_search = general health information or anything else.\n"
+        "Important: asking to be reminded about an appointment is create_reminder; asking to book one is request_appointment.\n"
+        "Do not answer the user. Output only the tool name."
+    )
+
+    result = qwen_generate(
+        [
+            {"role": "system", "content": classification_prompt},
+            {"role": "user", "content": text},
+        ],
+        max_new_tokens=24,
+    )
+    if result:
+        candidate = result.strip().split()[0].strip("`.,:;\"'()")
+        if candidate in allowed_tools:
+            return candidate
+
+    # Safe fallback when model loading or generation fails.
+    t = normalize_ar(text)
+    if any(phrase in t for phrase in ["ما مواعيدي", "مواعيدي اليوم", "جدولي اليوم", "انشطتي اليوم", "تذكيراتي اليوم", "ما لدي اليوم", "مواعيدي وتذكيراتي"]):
+        return "get_daily_schedule"
+    if any(x in t for x in ["احجز موعد", "حجز موعد", "ابي موعد", "اريد موعد", "احجز", "حجز", "موعد طبيب"]):
+        return "request_appointment"
     if any(x in t for x in ["ذكرني", "تذكير", "نبهني"]):
         return "create_reminder"
-
-    # Detect schedule questions before appointment requests.
-    if any(
-        phrase in t
-        for phrase in [
-            "ما مواعيدي",
-            "مواعيدي اليوم",
-            "مواعيدي وانشطتي",
-            "مواعيدي وتذكيراتي",
-            "جدولي اليوم",
-            "انشطتي اليوم",
-            "تذكيراتي اليوم",
-            "ما لدي اليوم",
-        ]
-    ):
-        return "get_daily_schedule"
-
     if any(x in t for x in ["ضغط", "سكر", "قراءة", "صحتي", "القراءات", "وزن", "نومي"]):
         return "analyze_health"
-
-    if any(x in t for x in ["موعد", "احجز", "حجز", "طبيب", "مستشفى"]):
-        return "request_appointment"
-
     if any(x in t for x in ["مشي", "اتدرب", "اتمرن", "رياضة", "نشاط"]):
         return "activity_guidance"
-
     if "جدول" in t or "اليوم" in t:
         return "get_daily_schedule"
-
     return "knowledge_search"
 
 
@@ -506,89 +582,76 @@ def build_daily_schedule_answer():
 
 
 def assistant_reply(user_text):
+    """Route with Qwen, retrieve application data in Python, then answer safely."""
     tool = route_user_request(user_text)
     refs = []
     result = None
 
     if tool == "analyze_health":
-        df = query_df(
-            "SELECT * FROM health_readings ORDER BY recorded_at DESC LIMIT 7"
-        )
+        df = query_df("SELECT * FROM health_readings ORDER BY recorded_at DESC LIMIT 7")
         if df.empty:
-            answer = (
-                "لا توجد قراءات مسجلة حالياً. يمكنك إضافة قراءة من صفحة السجل الصحي."
-            )
+            fallback = "لا توجد قراءات مسجلة حالياً. يمكنك إضافة قراءة من صفحة السجل الصحي."
+            context = "لا توجد قراءات صحية مسجلة."
         else:
             latest = df.iloc[0]
-            parts = []
-
+            parts = [f"تاريخ آخر سجل: {latest['recorded_at']}"]
             if pd.notna(latest["systolic"]) and pd.notna(latest["diastolic"]):
-                parts.append(
-                    f"آخر قراءة مسجلة للضغط هي "
-                    f"{int(latest['systolic'])}/{int(latest['diastolic'])}"
-                )
-
+                parts.append(f"ضغط الدم: {int(latest['systolic'])}/{int(latest['diastolic'])} mmHg")
             if pd.notna(latest["glucose"]):
-                context = latest["glucose_context"] or "توقيت غير محدد"
-                parts.append(
-                    f"وقراءة السكر {latest['glucose']} ملغم/دل ({context})"
-                )
-
+                parts.append(f"سكر الدم: {latest['glucose']} mg/dL، التوقيت: {latest['glucose_context'] or 'غير محدد'}")
             if pd.notna(latest["steps"]):
-                parts.append(f"وعدد الخطوات المسجل {int(latest['steps'])}")
-
+                parts.append(f"الخطوات: {int(latest['steps'])}")
             if pd.notna(latest["sleep_hours"]):
-                parts.append(f"وساعات النوم {latest['sleep_hours']}")
-
-            answer = (
-                "، ".join(parts)
-                + ". هذه قراءات مسجلة وليست تشخيصاً طبياً. "
-                "قراءة واحدة لا تكفي وحدها لتقييم الحالة؛ راجع الاتجاهات "
-                "والخطة الشخصية مع مقدم الرعاية الصحية."
+                parts.append(f"النوم: {latest['sleep_hours']} ساعة")
+            context = "\n".join(parts)
+            fallback = (
+                "آخر بيانات مسجلة: " + "، ".join(parts[1:]) + ". "
+                "هذه بيانات مسجلة وليست تشخيصاً طبياً. ناقش الاتجاهات مع مقدم الرعاية الصحية."
             )
-
+        answer = qwen_answer(user_text, context, fallback)
         return answer, tool, refs, result
 
     if tool == "get_daily_schedule":
-        return build_daily_schedule_answer(), tool, refs, result
+        fallback = build_daily_schedule_answer()
+        answer = qwen_answer(user_text, fallback, fallback)
+        return answer, tool, refs, result
 
     if tool == "activity_guidance":
-        answer = (
-            "يمكننا استكشاف نشاط خفيف مثل المشي، لكن ينبغي أن يتناسب مع قدرتك "
-            "الحركية وأي قيود أو تعليمات من مقدم الرعاية الصحية. "
+        fallback = (
+            "يمكن التفكير في نشاط خفيف مثل المشي إذا كان مناسباً لقدرتك وتعليمات مقدم الرعاية الصحية. "
             "ابدأ فقط بالنشاط المسموح لك، وتوقف إذا شعرت بأعراض غير معتادة."
         )
+        answer = qwen_answer(user_text, "لا توجد معلومات شخصية عن القدرة الحركية أو القيود الصحية.", fallback)
         return answer, tool, refs, result
 
     if tool == "create_reminder":
         answer = (
-            "بالتأكيد، يمكنك إنشاء تذكير جديد. انتقل إلى صفحة «التذكيرات» "
-            "لإدخال عنوان التذكير والتاريخ والوقت ثم حفظه."
+            "بالتأكيد، يمكنني مساعدتك في إنشاء تذكير. انتقل إلى صفحة «التذكيرات» "
+            "وأدخل العنوان والتاريخ والوقت. بالنسبة للأدوية، أدخل التعليمات كما وردت في الوصفة فقط."
         )
         return answer, tool, refs, result
 
     if tool == "request_appointment":
         answer = (
-            "يمكنني مساعدتك في تقديم طلب موعد طبي. انتقل إلى صفحة «المواعيد» "
-            "لاختيار التخصص والتاريخ المفضل وإرسال الطلب. "
-            "هذا الطلب تجريبي، ولا يُعد الموعد محجوزاً حتى يؤكده مزود الخدمة."
+            "يمكنك تقديم طلب موعد من صفحة «المواعيد» باختيار التخصص والتاريخ المفضل. "
+            "هذا التطبيق تجريبي ولا يتصل بمزود مواعيد؛ لذلك الطلب ليس حجزاً مؤكداً."
         )
         return answer, tool, refs, result
 
     results = bm25_search(user_text, top_k=3)
     refs = [ref for ref, score in results if score > 0]
-
     if not refs:
-        return (
+        fallback = (
             "عذراً، لم أجد معلومات كافية في قاعدة المعرفة للإجابة بثقة. "
-            "يمكنك إعادة صياغة السؤال أو التواصل مع مقدم الرعاية الصحية.",
-            "knowledge_search",
-            [],
-            None,
+            "يمكنك إعادة صياغة السؤال أو التواصل مع مقدم الرعاية الصحية."
         )
+        return fallback, "knowledge_search", [], None
 
-    best = refs[0]
-    answer = f"{KNOWLEDGE[best]} [{best}]"
+    context = "\n".join(f"[{ref}] {KNOWLEDGE[ref]}" for ref in refs)
+    fallback = "\n\n".join(f"{KNOWLEDGE[ref]} [{ref}]" for ref in refs[:2])
+    answer = qwen_answer(user_text, context, fallback)
+    # Attach the retrieved references so the answer can be traced to the local KB.
+    answer += "\n\nالمراجع المعرفية: " + ", ".join(refs)
     return answer, "knowledge_search", refs, result
 
 
@@ -862,7 +925,7 @@ elif page == "السجل الصحي":
 elif page == "المساعد الذكي":
     st.title("المساعد الذكي")
     st.markdown(
-        "اكتب سؤالك بالعربية. هذه نسخة أولية تستخدم توجيهاً تجريبياً للأدوات وقاعدة معرفة محلية."
+        "اكتب سؤالك بالعربية أو الإنجليزية. يستخدم التطبيق نموذج Qwen3-0.6B محلياً لفهم النية وصياغة الإجابة، مع أدوات Python وقاعدة معرفة محلية."
     )
     st.markdown(
         '<div class="notice">المساعد في هذه النسخة يعتمد على قواعد وأمثلة محلية، '
@@ -948,10 +1011,9 @@ elif page == "المساعد الذكي":
         )
         st.rerun()
 
-    st.subheader("تحليل التوكنز باستخدام Qwen Tokenizer")
+    st.subheader("Qwen3-0.6B: النموذج ومحلل التوكنز")
     st.caption(
-        f"المحلل المستخدم: {MODEL_NAME}. هذا القسم يحسب وحدات النص فقط؛ "
-        "ولا يشغّل نموذج Qwen لتوليد الإجابات."
+        f"النموذج المستخدم: {MODEL_NAME}. يستخدم التطبيق النموذج لتصنيف الطلبات وتوليد بعض الإجابات، كما يستخدم Tokenizer لحساب التوكنز."
     )
     token_samples = {
         "العربية": "أريد معرفة آخر قراءة لضغط الدم والسكر.",
@@ -976,8 +1038,7 @@ elif page == "المساعد الذكي":
             "تحقق من اتصال الإنترنت وتثبيت transformers."
         )
     st.caption(
-        "قد يختلف عدد التوكنز عن عدد الكلمات؛ كما أن هذا القياس يخص Qwen/Qwen3-0.6B "
-        "ولا يمثل بالضرورة عدد التوكنز المحاسَب عليه لدى واجهة API لنموذج آخر."
+        "قد يختلف عدد التوكنز عن عدد الكلمات. يتم تحميل أوزان النموذج عند أول استخدام؛ وقد يحتاج إلى ذاكرة كبيرة واتصال إنترنت أول مرة."
     )
 
     st.markdown("**جرّب أحد الأمثلة:**")
