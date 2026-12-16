@@ -85,9 +85,9 @@ pip install -r requirements.txt
 
 ### 4. إعداد مفتاح Gemini API
 
-أنشئي مجلداً باسم `.streamlit`، وداخله ملفاً باسم `secrets.toml`.
+أنشئ مجلداً باسم .streamlit، وداخله ملفاً باسم secrets.toml.
 
-أضيفي السطر التالي:
+أضف السطر التالي:
 
 ```toml
 GEMINI_API_KEY = "YOUR_GEMINI_API_KEY"
@@ -122,7 +122,8 @@ https://elderdaily-ai.streamlit.app/
 
 حساب الهيئة على منصة X:https://x.com/SDAIA_SA
 
-@SDAIA Academy
+@SDAIA Academy 
+
 *الإشارة إلى سدايا هنا تأتي في إطار السياق الأكاديمي والاهتمام بمجالات الذكاء الاصطناعي، ولا تعني أن المشروع معتمد أو ممول أو مدعوم رسمياً من الهيئة.*
 
 ## ⚠️ حدود الاستخدام والمسؤولية
